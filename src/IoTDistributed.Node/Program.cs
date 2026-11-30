@@ -1,9 +1,10 @@
 
+using IoTDistributed.Node.Gossip;
+using IoTDistributed.Node.Persistence;
 using IoTDistributed.Node.Services;
 using IoTDistributed.Node.Workers;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Npgsql;
-using IoTDistributed.Node.Persistence;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -35,9 +36,30 @@ builder.Services.AddScoped<SensorRepository>();
 builder.Services.AddScoped<ReplicationService>();
 builder.Services.AddHostedService<MqttSensorWorker>();
 builder.Services.AddScoped<SensorIngestionService>();
+builder.Services.AddScoped<GossipRepository>();
+
 
 var app = builder.Build();
 
 app.MapGrpcService<ClusterGrpcService>();
 
+// Inicializa o estado Gossip deste nó.
+using (var scope = app.Services.CreateScope())
+{
+    var gossipRepository =
+        scope.ServiceProvider
+            .GetRequiredService<GossipRepository>();
+
+    await gossipRepository.InitializeAsync();
+
+    VectorClock clock =
+        await gossipRepository.GetClockAsync();
+
+    app.Logger.LogInformation(
+        "NODE {NodeId}: Gossip inicializado. Clock: {Clock}",
+        builder.Configuration.GetValue<int>("NODE_ID"),
+        clock);
+}
+
 app.Run();
+
