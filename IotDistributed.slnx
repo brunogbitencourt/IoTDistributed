@@ -3,4 +3,7 @@
     <Project Path="src/IoTDistributed.Api/IoTDistributed.Api.csproj" />
     <Project Path="src/IoTDistributed.Node/IoTDistributed.Node.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/IoTDistributed.Node.Tests/IoTDistributed.Node.Tests.csproj" />
+  </Folder>
 </Solution>
