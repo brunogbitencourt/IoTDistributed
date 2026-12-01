@@ -6,18 +6,18 @@ namespace IoTDistributed.Node.Services;
 public class SensorIngestionService
 {
     private readonly SensorRepository _repository;
-    private readonly ReplicationService _replicationService;
+    private readonly GossipRepository _gossipRepository;
     private readonly IConfiguration _configuration;
     private readonly ILogger<SensorIngestionService> _logger;
 
     public SensorIngestionService(
         SensorRepository repository,
-        ReplicationService replicationService,
+        GossipRepository gossipRepository,
         IConfiguration configuration,
         ILogger<SensorIngestionService> logger)
     {
         _repository = repository;
-        _replicationService = replicationService;
+        _gossipRepository = gossipRepository;
         _configuration = configuration;
         _logger = logger;
     }
@@ -71,16 +71,13 @@ public class SensorIngestionService
                     "Tópico MQTT não corresponde ao sensor.");
         }
 
-        bool inserted = await _repository.SaveAsync(
-            reading,
-            cancellationToken);
+        // Um único COMMIT registra a medição, o log e o relógio causal.
+        // A disseminação para os peers agora é responsabilidade do
+        // GossipWorker, que relê o log após quedas e reinicializações.
+        var updatedClock = await _gossipRepository.SaveLocalUpdateAsync(
+            reading, cancellationToken);
 
-        if (inserted)
-        {
-            await _replicationService.ReplicateAsync(
-                reading,
-                cancellationToken);
-        }
+        bool inserted = updatedClock is not null;
 
         _logger.LogInformation(
             "NODE {NodeId}: sensor {SensorId}, evento {EventId}, inserido: {Inserted}",

@@ -482,4 +482,61 @@ public sealed class GossipRepositoryIntegrationTests
             clockNode3.ToArray(),
             finalClock.ToArray());
     }
+
+    // O log permite que um peer atrasado recupere atualizações.
+    [GossipDatabaseFact]
+    public async Task GetUpdatesSince_DeveExporEventoPosteriorAoClock()
+    {
+        await using var source = CreateDataSource();
+        var repository = CreateRepository(source);
+        await repository.InitializeAsync();
+
+        VectorClock before = await repository.GetClockAsync();
+
+        var reading = new SensorReading(
+            Guid.NewGuid(), "TEMP-001", 23.75,
+            DateTime.UtcNow, 1);
+
+        VectorClock? newClock =
+            await repository.SaveLocalUpdateAsync(reading);
+
+        Assert.NotNull(newClock);
+
+        var updates = await repository.GetUpdatesSinceAsync(before, 90);
+
+        var match = Assert.Single(updates.Where(
+            item => item.Reading.EventId == reading.EventId));
+
+        Assert.Equal(newClock.ToArray(), match.Clock.ToArray());
+        Assert.Equal(reading.Value, match.Reading.Value);
+    }
+
+    // Um GUID existente não pode passar a identificar outra medição.
+    [GossipDatabaseFact]
+    public async Task ReceiveUpdate_DeveRejeitarEventoComGuidConflitante()
+    {
+        await using var source = CreateDataSource();
+        var repository = CreateRepository(source);
+        await repository.InitializeAsync();
+
+        VectorClock before = await repository.GetClockAsync();
+        VectorClock incomingClock = before.Increment(2);
+
+        var original = new SensorReading(
+            Guid.NewGuid(), "PRESS-001", 3.5,
+            DateTime.UtcNow, 2);
+
+        Assert.True(await repository.ReceiveUpdateAsync(
+            original, incomingClock));
+
+        var modified = original with { Value = 999 };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => repository.ReceiveUpdateAsync(
+                modified, incomingClock));
+
+        VectorClock after = await repository.GetClockAsync();
+        Assert.Equal(incomingClock.ToArray(), after.ToArray());
+    }
+
 }

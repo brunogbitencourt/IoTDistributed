@@ -11,8 +11,16 @@ service Cluster {
     rpc SubmitReading (SensorReadingRequest)
       returns (SensorReadingReply);
 
+    // Legado: preservado para compatibilidade, mas desativado no servidor.
     rpc ReplicateReading (ReplicateReadingRequest)
-       returns (ReplicateReadingReply);    
+       returns (ReplicateReadingReply);
+
+    rpc GetGossipState (GetGossipStateRequest)
+        returns (GetGossipStateReply);
+    rpc GetGossipUpdates (GetGossipUpdatesRequest)
+        returns (GetGossipUpdatesReply);
+    rpc PushGossipUpdates (PushGossipUpdatesRequest)
+        returns (PushGossipUpdatesReply);
 }
 
 message PingRequest {
@@ -51,4 +59,51 @@ message ReplicateReadingReply {
   string event_id = 1;
   bool inserted = 2;
   int32 node_id = 3;
+}
+
+
+// Relógio aplicado (não inclui atualizações recebidas ainda pendentes).
+message GossipVectorClock {
+    repeated int64 values = 1;
+}
+
+message GossipUpdate {
+    string event_id = 1;
+    string sensor_id = 2;
+    double value = 3;
+    int64 collected_at_unix_ms = 4;
+    int32 origin_node_id = 5;
+    GossipVectorClock vector_clock = 6;
+}
+
+message GetGossipStateRequest {
+    int32 requester_node_id = 1;
+}
+
+message GetGossipStateReply {
+    int32 responder_node_id = 1;
+    GossipVectorClock applied_clock = 2;
+}
+
+message GetGossipUpdatesRequest {
+    int32 requester_node_id = 1;
+    GossipVectorClock applied_clock = 2;
+    int32 max_updates = 3;
+}
+
+message GetGossipUpdatesReply {
+    int32 responder_node_id = 1;
+    repeated GossipUpdate updates = 2;
+}
+
+message PushGossipUpdatesRequest {
+    int32 sender_node_id = 1;
+    repeated GossipUpdate updates = 2;
+}
+
+message PushGossipUpdatesReply {
+    int32 receiver_node_id = 1;
+    int32 received_count = 2;
+    // Quantas atualizações enviadas já estão aplicadas no destinatário.
+    int32 applied_count = 3;
 }

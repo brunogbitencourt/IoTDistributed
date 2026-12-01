@@ -33,7 +33,7 @@ Conceitos implementados ou explorados:
 - **Sistemas distribuídos:** três instâncias .NET executam separadamente, usando o mesmo código e configurações diferentes.
 - **Comunicação assíncrona:** o broker **EMQX** recebe publicações MQTT dos sensores e entrega aos nós inscritos.
 - **Comunicação RPC:** os nós trocam requisições **gRPC/HTTP/2**, com contratos Protocol Buffers.
-- **Replicação entre nós:** o nó responsável por cada sensor persiste a leitura e tenta enviar cópias aos outros dois nós.
+- **Replicação Gossip causal:** as medições e seus relógios vetoriais são persistidos em transações PostgreSQL; os nós trocam atualizações periodicamente via gRPC.
 - **Idempotência:** o identificador único `event_id` impede uma segunda inserção do mesmo evento no mesmo banco.
 - **Observabilidade:** uma API REST permite consultar leituras, estado dos bancos e divergências; o React exibe esses dados.
 - **Análise de falhas:** é possível parar um nó, observar réplicas faltantes e identificar os eventos ausentes.
@@ -50,9 +50,9 @@ flowchart TB
     MQ -->|"PRESS-001"| N2["NODE 2 - .NET / gRPC"]
     MQ -->|"LEVEL-001"| N3["NODE 3 - .NET / gRPC"]
 
-    N1 <-->|"ReplicateReading"| N2
-    N2 <-->|"ReplicateReading"| N3
-    N1 <-->|"ReplicateReading"| N3
+    N1 <-->|"GetGossipState / Push / Pull"| N2
+    N2 <-->|"Gossip causal"| N3
+    N1 <-->|"Gossip causal"| N3
 
     N1 --> DB1[("PostgreSQL DB1")]
     N2 --> DB2[("PostgreSQL DB2")]
@@ -71,8 +71,8 @@ flowchart TB
 3. O **EMQX** entrega a mensagem ao nó inscrito naquele tópico.
 4. O `MqttSensorWorker` valida o JSON e chama `SensorIngestionService`.
 5. O serviço valida o sensor, seu **nó proprietário** e o tópico recebido; então persiste a leitura no PostgreSQL local.
-6. Se o evento foi inserido pela primeira vez, `ReplicationService` envia chamadas gRPC `ReplicateReading` aos outros dois nós.
-7. Cada destinatário grava a cópia em seu próprio PostgreSQL, preservando o `event_id` e o nó de origem.
+6. O serviço persiste leitura, log Gossip e relógio vetorial atomicamente. O Worker Gossip consulta periodicamente os peers e envia/recebe atualizações via gRPC.
+7. Cada destinatário registra eventos no log e aplica somente atualizações cujas dependências causais estejam satisfeitas. Se um nó caiu, recebe as atualizações faltantes ao retornar.
 8. A API consulta os bancos e disponibiliza medições e comparações; o dashboard apresenta resultados e divergências.
 
 O fluxo de entrada é **MQTT → processamento local → gRPC entre nós**. O frontend não escreve diretamente no banco.
@@ -105,19 +105,22 @@ IoTDistributed/
 ├── IotDistributed.slnx
 ├── database/
 │   ├── 001_initial_schema.sql
-│   └── 002_add_mqtt_topic.sql
+│   ├── 002_add_mqtt_topic.sql
+│   └── 003_gossip_state.sql
 ├── src/
 │   ├── IoTDistributed.Node/
 │   │   ├── Program.cs
 │   │   ├── Protos/cluster.proto
 │   │   ├── Services/
 │   │   │   ├── ClusterGrpcService.cs
-│   │   │   ├── ReplicationService.cs
 │   │   │   └── SensorIngestionService.cs
+│   │   ├── Gossip/ (VectorClock, mapeamentos)
+│   │   ├── Persistance/GossipRepository.cs
 │   │   ├── Workers/
 │   │   │   ├── MqttSensorWorker.cs
 │   │   │   ├── DatabaseConnectionWorker.cs
-│   │   │   └── PeerPingWorker.cs
+│   │   │   ├── PeerPingWorker.cs
+│   │   │   └── GossipWorker.cs
 │   │   ├── Persistance/SensorRepository.cs
 │   │   ├── Dockerfile
 │   │   ├── compose.yml
@@ -416,8 +419,9 @@ Arquivos principais:
 | [`Protos/cluster.proto`](src/IoTDistributed.Node/Protos/cluster.proto) | Contrato das operações RPC e mensagens |
 | [`ClusterGrpcService.cs`](src/IoTDistributed.Node/Services/ClusterGrpcService.cs) | Implementa os métodos gRPC |
 | [`MqttSensorWorker.cs`](src/IoTDistributed.Node/Workers/MqttSensorWorker.cs) | Conexão MQTT e assinatura dos tópicos do nó |
-| [`SensorIngestionService.cs`](src/IoTDistributed.Node/Services/SensorIngestionService.cs) | Validação, gravação inicial e disparo da replicação |
-| [`ReplicationService.cs`](src/IoTDistributed.Node/Services/ReplicationService.cs) | Envios gRPC aos peers |
+| [`SensorIngestionService.cs`](src/IoTDistributed.Node/Services/SensorIngestionService.cs) | Validação e gravação causal transacional |
+| [`GossipWorker.cs`](src/IoTDistributed.Node/Workers/GossipWorker.cs) | Sincronização Gossip periódica, detecção de indisponibilidade e recuperação |
+| [`GossipRepository.cs`](src/IoTDistributed.Node/Persistance/GossipRepository.cs) | Log Gossip, relógios, pendências e transações |
 | [`SensorRepository.cs`](src/IoTDistributed.Node/Persistance/SensorRepository.cs) | SQL com Dapper/Npgsql |
 | [`DatabaseConnectionWorker.cs`](src/IoTDistributed.Node/Workers/DatabaseConnectionWorker.cs) | Teste e log da conexão inicial ao banco |
 | [`PeerPingWorker.cs`](src/IoTDistributed.Node/Workers/PeerPingWorker.cs) | Implementação opcional de chamadas periódicas a `Ping` |
@@ -430,11 +434,14 @@ Arquivos principais:
 |---|---|
 | `Ping(PingRequest) → PingReply` | Um nó ou cliente verifica se o serviço RPC de outro nó responde |
 | `SubmitReading(SensorReadingRequest) → SensorReadingReply` | Entrada de medição via gRPC com validação de proprietário |
-| `ReplicateReading(ReplicateReadingRequest) → ReplicateReadingReply` | Nó de origem envia um evento para ser persistido como réplica |
+| `ReplicateReading(ReplicateReadingRequest) → ReplicateReadingReply` | RPC legado mantido no contrato, mas desativado para gravações |
+| `GetGossipState` | Consulta o relógio vetorial aplicado do peer |
+| `GetGossipUpdates` | Recupera atualizações que faltam ao requisitante |
+| `PushGossipUpdates` | Transmite um lote de atualizações causais ao peer |
 
 Os contratos estão em [`cluster.proto`](src/IoTDistributed.Node/Protos/cluster.proto). As classes `ClusterClient`, mensagens e clientes assíncronos são gerados a partir do arquivo `.proto` durante o build.
 
-No fluxo normal MQTT, **`ReplicateReading`** é o método de comunicação entre réplicas. `SubmitReading` está disponível para entrada via RPC, sem ser o caminho usado pelo firmware.
+No fluxo normal MQTT, a replicação ocorre pelo **GossipWorker**, usando consultas e envio de atualizações causais. `SubmitReading` continua disponível para entrada via RPC. O legado `ReplicateReading` rejeita gravações para não criar registros sem carimbo causal.
 
 A propriedade `PEERS` do Compose identifica os dois vizinhos de cada nó. Exemplo de `node-1`:
 
@@ -442,7 +449,7 @@ A propriedade `PEERS` do Compose identifica os dois vizinhos de cada nó. Exempl
 2=http://node-2:8080;3=http://node-3:8080
 ```
 
-`ReplicationService` envia as requisições aos dois peers de maneira concorrente (via `Task.WhenAll`), com **prazo de três segundos por chamada**. O serviço registra o número de peers que confirmaram. Nesta versão, falhas de replicação **não são enfileiradas para reenvio posterior**.
+O Worker Gossip utiliza os peers configurados, troca atualizações periodicamente e mantém o log no PostgreSQL, permitindo reenvios após falhas. Consulte a [documentação do Gossip](docs/gossip.md) para arquitetura, comandos e limitações.
 
 ### 2. `IoTDistributed.Api` — API REST
 
@@ -670,7 +677,7 @@ Abra a aba **Replicação**, escolha a janela de **5 minutos** e verifique os GU
 docker compose stop node-3
 ```
 
-Mantenha o simulador executando e deixe novas leituras serem publicadas. O `node-1` e o `node-2` continuam processando seus respectivos sensores, mas tentativas de replicação ao `node-3` falham. O **DB3 continua online**, permitindo que a API compare os eventos de cada banco.
+Mantenha o simulador executando e deixe novas leituras serem publicadas. O `node-1` e o `node-2` continuam processando seus respectivos sensores; seus ciclos Gossip detectam a ausência do `node-3`. O **DB3 continua online**, permitindo que a API compare os eventos de cada banco.
 
 **4. Observar as divergências:**
 
@@ -688,7 +695,7 @@ docker compose start node-3
 docker compose ps -a
 ```
 
-**Resultado esperado e limitação:** o nó volta a processar novas mensagens, mas o código atual **não possui mecanismo automático de reparação das leituras perdidas** durante a indisponibilidade. Divergências antigas podem permanecer visíveis enquanto seus `collected_at` estiverem na janela selecionada. Não há garantia de zero divergências após reiniciar o processo.
+**Resultado esperado:** quando o processo `node-3` retornar, o Gossip recuperará e aplicará automaticamente as atualizações produzidas nos nós disponíveis, respeitando dependências causais. Confira a convergência das contagens dos logs aplicados ou os GUIDs do período. As mensagens de `LEVEL-001` publicadas enquanto seu único consumidor estava desligado não têm recuperação garantida, pois não implementamos failover MQTT.
 
 > **Experimento diferente:** parar `db3`, em vez de `node-3`, torna o banco inacessível. Nesse cenário a comparação será **parcial** e o painel deverá sinalizar que não consegue confirmar os registros daquele banco. Para recuperá-lo: `docker compose start db3`.
 
@@ -768,15 +775,15 @@ docker compose --profile demo logs --tail 100
 
 O projeto já demonstra o caminho completo de uma medição e os mecanismos básicos de replicação. Ainda assim, algumas funcionalidades não estão implementadas e não devem ser confundidas com garantias de produção:
 
-- A replicação é **tentativa imediata de envio a dois peers**. Falhas são registradas, mas não existe fila persistente, *outbox*, reenvio automático nem reconciliação de eventos ausentes.
+- **Gossip causal:** relógios vetoriais, log persistido, aplicação causal e propagação periódica permitem recuperar eventos após a volta de um nó, desde que estejam registrados em algum banco sobrevivente.
 - **Não há eleição de líder**, consenso ou coordenação global de escritas.
 - `PeerPingWorker` está implementado, porém **não registrado** no `Program.cs` atual; chamadas `Ping` podem ser feitas sob demanda.
-- O método MQTT **QoS 1** assegura semântica *at least once* no trecho MQTT, não confirmação de persistência nos três bancos. A chave primária do GUID auxilia a idempotência das inserções.
+- O método MQTT **QoS 1** permite reentrega MQTT, mas não garante persistência de todos os eventos durante a queda do nó proprietário. A chave primária do GUID auxilia a idempotência das inserções.
 - A análise de divergências compara conjuntos de GUIDs por **janela UTC de até 1 hora**; não verifica igualdade de valores/campos de eventos com o mesmo GUID nem repara diferenças.
 - O simulador e o firmware geram **valores artificiais**; este repositório não depende de sensores físicos para executar o experimento.
 - Credenciais, broker sem TLS e endpoints são próprios de **ambiente acadêmico/local**. Para ambiente exposto à Internet seriam necessárias autenticação, gestão de segredos, criptografia e políticas de rede apropriadas.
 
-Possíveis evoluções: detecção ativa de falhas, fila de replicações pendentes, reconciliação por GUID, política de reenvio, testes automatizados de falha e observabilidade distribuída.
+Possíveis evoluções: failover MQTT, carimbos de tempo de sessão de clientes, controle dinâmico de membros e métricas avançadas de convergência. Consulte [Gossip e recuperação de réplicas](docs/gossip.md).
 
 ---
 

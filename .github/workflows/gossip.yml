@@ -1,0 +1,124 @@
+name: Gossip CI
+
+on:
+  push:
+    paths:
+      - "src/IoTDistributed.Node/**"
+      - "database/**"
+      - "tests/IoTDistributed.Node.Tests/**"
+      - ".github/workflows/gossip.yml"
+  pull_request:
+    paths:
+      - "src/IoTDistributed.Node/**"
+      - "database/**"
+      - "tests/IoTDistributed.Node.Tests/**"
+      - ".github/workflows/gossip.yml"
+
+jobs:
+  build-and-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: iot
+          POSTGRES_PASSWORD: admin
+          POSTGRES_DB: iotdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U iot -d iotdb"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      PGPASSWORD: admin
+      GOSSIP_TEST_CONNECTION_STRING: "Host=127.0.0.1;Port=5432;Database=iotdb;Username=iot;Password=admin"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Ensure PostgreSQL client
+        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y postgresql-client)
+      - name: Initialize integration schema
+        run: |
+          for script in database/[0-9][0-9][0-9]_*.sql; do
+            echo "Applying $script"
+            psql -h 127.0.0.1 -U iot -d iotdb -v ON_ERROR_STOP=1 -f "$script"
+          done
+      - name: Build and test
+        run: dotnet test IotDistributed.slnx -c Release
+
+  recovery-smoke:
+    needs: build-and-integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start three nodes and MQTT simulator
+        run: |
+          docker compose -f src/IoTDistributed.Node/compose.yml \
+            --profile demo up -d --build node-1 node-2 node-3 simulator
+      - name: Verify outage and eventual convergence
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMPOSE=src/IoTDistributed.Node/compose.yml
+          count() {
+            docker compose -f "$COMPOSE" exec -T "$1" \
+              psql -U iot -d iotdb -Atc \
+              "SELECT COUNT(*) FROM gossip_update_log WHERE applied_at IS NOT NULL;" \
+              | tr -d '\r'
+          }
+
+          echo "Waiting for all nodes to process initial updates..."
+          for i in $(seq 1 50); do
+            a=$(count db1)
+            b=$(count db2)
+            c=$(count db3)
+            if [ "$a" -ge 3 ] && [ "$b" -ge 3 ] && [ "$c" -ge 3 ]; then
+              break
+            fi
+            sleep 3
+          done
+          test "$a" -ge 3
+          test "$b" -ge 3
+          test "$c" -ge 3
+
+          docker compose -f "$COMPOSE" stop node-3
+          echo "NODE 3 down; waiting for NODE 1/2 updates..."
+          sleep 22
+          docker compose -f "$COMPOSE" stop simulator
+          sleep 3
+
+          a=$(count db1)
+          b=$(count db2)
+          c=$(count db3)
+          echo "During outage DB1=$a DB2=$b DB3=$c"
+          test "$a" -gt "$c"
+          test "$b" -gt "$c"
+
+          docker compose -f "$COMPOSE" start node-3
+          echo "Waiting for recovery via Gossip..."
+
+          converged=0
+          for i in $(seq 1 45); do
+            a=$(count db1)
+            b=$(count db2)
+            c=$(count db3)
+            if [ "$a" -eq "$b" ] && [ "$a" -eq "$c" ]; then
+              converged=1
+              break
+            fi
+            sleep 2
+          done
+
+          echo "After recovery DB1=$a DB2=$b DB3=$c"
+          test "$converged" -eq 1
+      - name: Show service logs on failure
+        if: failure()
+        run: docker compose -f src/IoTDistributed.Node/compose.yml logs --tail 160 node-1 node-2 node-3 simulator
+      - name: Clean up
+        if: always()
+        run: docker compose -f src/IoTDistributed.Node/compose.yml --profile demo down -v --remove-orphans

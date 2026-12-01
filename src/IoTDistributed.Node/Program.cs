@@ -33,10 +33,11 @@ builder.Services.AddSingleton(
 builder.Services.AddHostedService<DatabaseConnectionWorker>();
 builder.Services.AddScoped<SensorRepository>();
 // builder.Services.AddHostedService<SensorReadingTestWorker>();
-builder.Services.AddScoped<ReplicationService>();
+// A replicação antiga é substituída pelo log causal Gossip.
 builder.Services.AddHostedService<MqttSensorWorker>();
 builder.Services.AddScoped<SensorIngestionService>();
 builder.Services.AddScoped<GossipRepository>();
+builder.Services.AddHostedService<GossipWorker>();
 
 
 var app = builder.Build();

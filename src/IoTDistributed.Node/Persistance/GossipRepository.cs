@@ -109,6 +109,112 @@ public sealed class GossipRepository
     }
 
 
+
+    // Um vetor aplicado não garante que não haja atualizações pendentes.
+    // Selecionamos pelo número de sequência e distribuímos o lote por origem,
+    // impedindo que muitas atualizações de um nó causem starvation dos outros.
+    public async Task<IReadOnlyList<GossipUpdateRecord>> GetUpdatesSinceAsync(
+        VectorClock peerAppliedClock,
+        int maxUpdates = 90,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(peerAppliedClock);
+        if (peerAppliedClock.NodeCount != 3 ||
+            maxUpdates is < 3 or > 300)
+        {
+            throw new ArgumentException(
+                "Relógio ou tamanho de lote Gossip inválido.");
+        }
+
+        const string sql = """
+            WITH candidates AS (
+                SELECT event_id, sensor_id, value, collected_at,
+                       origin_node_id, origin_sequence, vector_clock,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY origin_node_id
+                           ORDER BY origin_sequence
+                       ) AS position_in_origin
+                FROM gossip_update_log
+                WHERE origin_sequence > CASE origin_node_id
+                    WHEN 1 THEN @after1
+                    WHEN 2 THEN @after2
+                    ELSE @after3
+                END
+            )
+            SELECT event_id, sensor_id, value, collected_at,
+                   origin_node_id, vector_clock
+            FROM candidates
+            WHERE position_in_origin <= @perOrigin
+            ORDER BY position_in_origin, origin_node_id
+            LIMIT @maxUpdates;
+            """;
+
+        var updates = new List<GossipUpdateRecord>();
+
+        await using var connection =
+            await _dataSource.OpenConnectionAsync(cancellationToken);
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        for (int id = 1; id <= 3; id++)
+            command.Parameters.AddWithValue($"after{id}", peerAppliedClock[id]);
+
+        command.Parameters.AddWithValue("perOrigin", maxUpdates / 3);
+        command.Parameters.AddWithValue("maxUpdates", maxUpdates);
+
+        await using var reader =
+            await command.ExecuteReaderAsync(cancellationToken);
+
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var reading = new SensorReading(
+                EventId: reader.GetGuid(0),
+                SensorId: reader.GetString(1),
+                Value: reader.GetDouble(2),
+                CollectedAtUtc: reader.GetDateTime(3),
+                OriginNodeId: reader.GetInt32(4));
+
+            var clock = VectorClock.FromValues(
+                reader.GetFieldValue<long[]>(5));
+
+            updates.Add(new GossipUpdateRecord(reading, clock));
+        }
+
+        return updates;
+    }
+
+    public async Task SavePeerKnowledgeAsync(
+        int peerNodeId,
+        VectorClock peerAppliedClock,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(peerAppliedClock);
+
+        if (peerNodeId is < 1 or > 3 ||
+            peerNodeId == _nodeId ||
+            peerAppliedClock.NodeCount != 3)
+        {
+            throw new ArgumentException("Estado de peer Gossip inválido.");
+        }
+
+        const string sql = """
+            INSERT INTO gossip_peer_knowledge
+                (peer_node_id, known_clock, last_seen_at)
+            VALUES (@peerId, @clock, NOW())
+            ON CONFLICT (peer_node_id)
+            DO UPDATE SET known_clock = EXCLUDED.known_clock,
+                          last_seen_at = NOW();
+            """;
+
+        await using var connection =
+            await _dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+
+        command.Parameters.AddWithValue("peerId", peerNodeId);
+        command.Parameters.AddWithValue("clock", peerAppliedClock.ToArray());
+
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     public async Task<VectorClock?> SaveLocalUpdateAsync(
         SensorReading reading,
         CancellationToken cancellationToken = default)
@@ -124,6 +230,17 @@ public sealed class GossipRepository
         {
             throw new ArgumentException("Medição inválida.");
         }
+
+        // O contrato gRPC transporta milissegundos. Normalizamos na
+        // origem para que todas as réplicas guardem a mesma precisão.
+        reading = reading with
+        {
+            CollectedAtUtc = DateTimeOffset
+                .FromUnixTimeMilliseconds(
+                    new DateTimeOffset(reading.CollectedAtUtc)
+                        .ToUnixTimeMilliseconds())
+                .UtcDateTime
+        };
 
         await using var connection =
             await _dataSource.OpenConnectionAsync(cancellationToken);
@@ -203,8 +320,11 @@ public sealed class GossipRepository
         }
 
         // Se o evento já existe, não avançamos o relógio.
+        // Também não aceitamos reutilizar um GUID com dados diferentes.
         if (insertedRows == 0)
         {
+            await ValidateStoredReadingAsync(
+                connection, transaction, reading, cancellationToken);
             await transaction.RollbackAsync(cancellationToken);
             return null;
         }
@@ -343,6 +463,27 @@ public sealed class GossipRepository
             currentClock = VectorClock.FromValues(values);
         }
 
+        // A origem lógica permanece vinculada ao proprietário do sensor.
+        // Esta verificação também protege o caminho PULL (que é local).
+        const string ownerSql = """
+            SELECT owner_node_id FROM sensors WHERE sensor_id = @sensorId;
+            """;
+        await using (var ownerCommand =
+            new NpgsqlCommand(ownerSql, connection, transaction))
+        {
+            ownerCommand.Parameters.AddWithValue(
+                "sensorId", reading.SensorId);
+            object? owner = await ownerCommand.ExecuteScalarAsync(
+                cancellationToken);
+
+            if (owner is not int ownerNodeId ||
+                ownerNodeId != reading.OriginNodeId)
+            {
+                throw new InvalidOperationException(
+                    "Sensor ou origem Gossip inválida.");
+            }
+        }
+
         // 2. Registra a atualização recebida,
         // mesmo que ainda não possa aplicá-la.
         const string insertLogSql = """
@@ -390,6 +531,12 @@ public sealed class GossipRepository
 
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
+
+        // Um event_id repetido é aceitável somente se todo o conteúdo
+        // e os metadados causais coincidirem com o registro original.
+        await ValidateStoredUpdateAsync(
+            connection, transaction, reading, incomingClock,
+            cancellationToken);
 
         // 3. Tenta aplicar as atualizações
         // cujas dependências já foram satisfeitas.
@@ -455,6 +602,80 @@ public sealed class GossipRepository
         return applied;
     }
 
+
+    private static async Task ValidateStoredReadingAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        SensorReading reading,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT sensor_id, value, collected_at, origin_node_id
+            FROM sensor_readings
+            WHERE event_id = @eventId;
+            """;
+
+        await using var command =
+            new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("eventId", reading.EventId);
+
+        await using var reader =
+            await command.ExecuteReaderAsync(cancellationToken);
+
+        if (!await reader.ReadAsync(cancellationToken) ||
+            reader.GetString(0) != reading.SensorId ||
+            reader.GetDouble(1) != reading.Value ||
+            new DateTimeOffset(reader.GetDateTime(2))
+                .ToUnixTimeMilliseconds() !=
+            new DateTimeOffset(reading.CollectedAtUtc)
+                .ToUnixTimeMilliseconds() ||
+            reader.GetInt32(3) != reading.OriginNodeId)
+        {
+            throw new InvalidOperationException(
+                "Mesmo event_id com dados de medição divergentes.");
+        }
+    }
+
+    private static async Task ValidateStoredUpdateAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        SensorReading reading,
+        VectorClock clock,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT sensor_id, value, collected_at,
+                   origin_node_id, vector_clock
+            FROM gossip_update_log
+            WHERE event_id = @eventId;
+            """;
+
+        await using var command =
+            new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("eventId", reading.EventId);
+
+        await using var reader =
+            await command.ExecuteReaderAsync(cancellationToken);
+
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new InvalidOperationException("Atualização não registrada.");
+
+        var storedClock = reader.GetFieldValue<long[]>(4);
+        long storedMs = new DateTimeOffset(
+            reader.GetDateTime(2)).ToUnixTimeMilliseconds();
+        long incomingMs = new DateTimeOffset(
+            reading.CollectedAtUtc).ToUnixTimeMilliseconds();
+
+        if (reader.GetString(0) != reading.SensorId ||
+            reader.GetDouble(1) != reading.Value ||
+            storedMs != incomingMs ||
+            reader.GetInt32(3) != reading.OriginNodeId ||
+            !storedClock.SequenceEqual(clock.ToArray()))
+        {
+            throw new InvalidOperationException(
+                "Mesmo event_id com dados ou relógio vetorial divergentes.");
+        }
+    }
 
     private sealed record PendingUpdate(
         SensorReading Reading,
@@ -583,7 +804,13 @@ public sealed class GossipRepository
                     command.Parameters.AddWithValue(
                         "originNodeId", reading.OriginNodeId);
 
-                    await command.ExecuteNonQueryAsync(cancellationToken);
+                    int insertedRows = await command.ExecuteNonQueryAsync(
+                        cancellationToken);
+                    if (insertedRows == 0)
+                    {
+                        await ValidateStoredReadingAsync(
+                            connection, transaction, reading, cancellationToken);
+                    }
                 }
 
                 // Marca a atualização como aplicada.
