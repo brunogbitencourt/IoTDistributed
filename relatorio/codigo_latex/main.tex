@@ -1,14 +1,13 @@
 \documentclass[12pt]{article}
 
 \usepackage{sbc-template}
-\usepackage{graphicx,url}
-\usepackage{float}
+\usepackage{url}
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
-\usepackage[brazil]{babel}
+\usepackage[brazilian]{babel}
 \sloppy
 
-\title{IoT Distributed: Coleta e Replicação de Leituras em uma Rede de Sensores}
+\title{IoT Distributed: Coleta e Replicação Causal de Leituras em uma Rede de Sensores}
 
 \author{Bruno G. Bitencourt\inst{1}, João M. A. Constâncio\inst{1},
 Ramon V. S. Corrêa\inst{1}}
@@ -21,194 +20,324 @@ Prof. Luigi D. C. Soares}
 \maketitle
 
 \begin{abstract}
-This paper describes an IoT project with three processing nodes and independent
-PostgreSQL databases. Readings received through MQTT are stored by the node
-responsible for each sensor and replicated through gRPC. An HTTP API allows
-users to check measurements and identify missing replicas. A .NET simulator
-provides readings for the demonstration, while optional ESP32 firmware uses
-NTP to synchronize its clock. We describe the architecture, implemented
-requirements, and ways to check the data stored in each database.
+We present an IoT prototype with three processing nodes and independent
+PostgreSQL databases. Sensor readings arrive via MQTT and are replicated
+between nodes by periodic gRPC exchanges. In the second stage, a persistent
+gossip log and vector clocks support causal application of updates and
+catch-up after a node restarts. An HTTP API exposes readings, database
+availability, and replica divergences. We discuss failure handling, the
+implemented tests, and limitations of recovery.
 \end{abstract}
 
 \begin{resumo}
-Neste trabalho, desenvolvemos um protótipo IoT com três nós e bancos PostgreSQL
-independentes. As leituras chegam por MQTT, são gravadas pelo nó responsável e
-enviadas aos demais por gRPC. Uma API HTTP permite consultar os registros e
-identificar cópias ausentes. A demonstração usa um simulador .NET; há também
-um firmware opcional para ESP32 que sincroniza seu relógio por NTP.
-Apresentamos a arquitetura, os recursos implementados e a verificação dos
-dados em cada banco.
+Apresentamos um protótipo IoT com três nós e bancos PostgreSQL independentes.
+Leituras recebidas por MQTT são replicadas entre os nós por trocas periódicas
+gRPC. Na segunda etapa, implementamos um log Gossip persistente e relógios
+vetoriais para aplicar atualizações em ordem causal e recuperar réplicas após
+o retorno de um nó. Uma API HTTP consulta leituras, disponibilidade dos
+bancos e divergências. Descrevemos o tratamento de falhas, os testes
+implementados e os limites da recuperação.
 \end{resumo}
 
 \section{Problema e objetivo}
 
-Quando um sistema recebe dados de vários sensores, é importante conseguir
-consultar as leituras armazenadas mesmo após a parada de um processo. A
-partir dessa situação, desenvolvemos um protótipo que recebe medições de
-temperatura, pressão e nível e as replica entre três nós, cada um com seu
-banco de dados. Assim, podemos acompanhar a troca de mensagens e verificar pela
-API em quais bancos cada leitura foi gravada. No Docker Compose, os
-contêineres são processos separados na mesma máquina.
+Em uma rede de sensores, a interrupção de um processo pode deixar cópias
+incompletas e dificultar consultas. Nosso protótipo recebe medições de
+temperatura, pressão e nível e distribui seu armazenamento entre três nós.
+Cada nó é proprietário de um sensor e mantém seu próprio PostgreSQL, mas os
+três bancos podem conter cópias dos mesmos eventos. O problema da segunda
+etapa é recuperar automaticamente as cópias que faltaram quando um nó ficou
+temporariamente inacessível, sem duplicar eventos nem aplicar atualizações
+antes de suas dependências causais.
 
-Usamos \texttt{TEMP-001} (nó 1), \texttt{PRESS-001} (nó 2) e
-\texttt{LEVEL-001} (nó 3). No perfil \texttt{demo}, o simulador .NET publica
-leituras a cada cinco segundos. Para a demonstração com ESP32 físico, o
-firmware gera valores simulados e sincroniza o relógio por NTP. O código está em
-\url{https://github.com/brunogbitencourt/IoTDistributed}.
+Os sensores são \texttt{TEMP-001} (nó 1), \texttt{PRESS-001} (nó 2) e
+\texttt{LEVEL-001} (nó 3). Para gerar dados sem hardware, um simulador .NET
+publica uma medição por sensor a cada cinco segundos no perfil \texttt{demo}.
+Há também firmware opcional para ESP32 com sincronização NTP. No ambiente
+fornecido pelo Docker Compose, os três nós executam em contêineres na mesma
+máquina, comunicando-se pela rede do Compose; não avaliamos uma implantação
+em computadores físicos distintos. Código-fonte e instruções de execução
+estão em \url{https://github.com/brunogbitencourt/IoTDistributed}.
 
 \section{Arquitetura e armazenamento}
 
-O publicador envia ao broker EMQX uma mensagem MQTT em JSON com
+O simulador ou o ESP32 publica no broker EMQX uma mensagem MQTT contendo
 \texttt{event\_id} (UUID), \texttt{sensor\_id}, \texttt{value} e
-\texttt{collected\_at\_utc}. Cada nó consulta o cadastro de sensores em seu
-banco e assina os tópicos MQTT sob sua responsabilidade.
+\texttt{collected\_at\_utc}. Cada nó consulta o cadastro local de sensores,
+assina somente os tópicos sob sua responsabilidade e valida a mensagem
+recebida. Assim, uma leitura de \texttt{TEMP-001}, publicada no tópico
+\texttt{iot/sensors/TEMP-001/readings}, entra pelo nó 1 e é armazenada em
+\texttt{db1}. Os nós 2 e 3 recebem a atualização depois, pelo protocolo
+Gossip sobre gRPC, e a gravam em \texttt{db2} e \texttt{db3}. A ingestão
+dos três sensores ocorre em processos independentes.
 
-Ao receber a mensagem, o nó valida o identificador, valor, data, sensor e
-tópico. Depois grava a leitura em \texttt{sensor\_readings} e envia cópias
-por gRPC. Por exemplo, \texttt{TEMP-001} publica em
-\texttt{iot/sensors/TEMP-001/readings}: o nó 1 grava em \texttt{db1} e solicita
-cópias aos nós 2 e 3, ligados a \texttt{db2} e \texttt{db3}.
+Cada banco contém o cadastro de sensores, as leituras, o estado da réplica,
+o log de atualizações e o último estado conhecido dos peers. O serviço
+\texttt{db-init} executa os scripts SQL nos três PostgreSQL, mantidos em
+volumes separados. A leitura armazena UUID, sensor, valor, instante de coleta
+e nó de origem. O log guarda também a sequência na origem, o relógio vetorial
+e o instante de aplicação.
+O UUID é chave primária: retransmissões idênticas não produzem novas leituras;
+o mesmo UUID em bancos diferentes representa as réplicas esperadas.
 
-O destinatário confere se a origem corresponde ao proprietário do sensor
-antes de gravar a cópia. A chave primária \texttt{event\_id} e o comando
-\texttt{ON CONFLICT DO NOTHING} evitam duplicatas no mesmo banco; o mesmo
-UUID nos três bancos representa as cópias esperadas.
+No Compose, \texttt{NODE\_ID}, \texttt{PEERS} e a conexão PostgreSQL definem a
+identidade, os endereços gRPC dos outros dois nós e o banco principal de cada
+processo. Os nós se encontram pelos nomes dos serviços na rede Docker.
+Os três podem receber e persistir medições em paralelo, pois cada sensor
+tem um proprietário e um banco de entrada independente. Já um ciclo Gossip
+percorre seus peers em sequência; não inferimos ganho de velocidade desse
+mecanismo sem medir carga e latência. O broker centraliza a distribuição
+MQTT, mas não o estado replicado dos bancos.
 
-Cada banco PostgreSQL possui a tabela \texttt{sensors}, com o nó proprietário e o
-tópico de cada sensor. O serviço \texttt{db-init} executa os scripts SQL que
-criam e preenchem as tabelas nos três bancos, mantidos em volumes Docker
-separados.
-
-Cada registro de \texttt{sensor\_readings} guarda o UUID, sensor, valor,
-horário de coleta e nó de origem. O banco preenche \texttt{created\_at} na
-inserção, permitindo distinguir o instante da persistência do horário da
-medição.
-
-O Compose inicia os nós após os testes de saúde dos bancos e a conclusão do
-\texttt{db-init}. Na pasta \texttt{src/IoTDistributed.Node}, executamos
-\texttt{docker compose -{}-profile demo up -d -{}-build}. A API ASP.NET Core
-consulta os três PostgreSQL, enquanto o dashboard acessa a API. A
-Figura~\ref{fig:arquitetura} resume esse fluxo.
-
-\begin{figure}[!htbp]
-\centering
-\includegraphics[width=.82\textwidth]{images/diagrama-projeto.jpeg}
-\caption{Visão conceitual do sistema: a ingestão ocorre nos nós; o simulador
-.NET e o ESP32 são alternativas para publicar medições.}
-\label{fig:arquitetura}
-\end{figure}
+Uma API ASP.NET Core consulta os três bancos, sem participar das escritas ou
+da replicação. O dashboard React acessa essa API para exibir medições,
+disponibilidade e divergências. A saúde do processo da API não equivale à
+saúde dos bancos ou dos serviços gRPC dos nós.
 
 \section{Requisitos de computação distribuída}
 
-\subsection{RPC com gRPC}
+\subsection{RPC e web services da primeira etapa}
 
-A comunicação entre os nós usa gRPC sobre HTTP/2. Cada um oferece
-\texttt{SubmitReading}, que recebe uma medição no nó responsável;
-\texttt{ReplicateReading}, que recebe a cópia e verifica a origem; e
-\texttt{Ping}, para chamadas pontuais de comunicação.
+Os nós usam gRPC sobre HTTP/2. \texttt{SubmitReading} permite inserir uma
+medição no nó proprietário e \texttt{Ping} verifica uma resposta RPC sob
+demanda. Na segunda etapa, o caminho normal de replicação passou a usar
+\texttt{GetGossipState}, \texttt{GetGossipUpdates} e
+\texttt{PushGossipUpdates}. O RPC anterior \texttt{ReplicateReading}
+continua no contrato, mas rejeita gravações para não contornar o log causal.
+Portanto, não há mais envio imediato de duas cópias após cada medição.
 
-Depois de salvar uma leitura nova, o nó chama os dois pares em paralelo,
-com prazo de três segundos por chamada. O serviço registra as confirmações
-e eventuais erros nos logs, preservando a leitura gravada localmente.
+As mensagens Gossip carregam identificadores dos nós, o relógio vetorial
+aplicado e, nas operações de transferência, lotes de atualizações. Cada
+atualização contém UUID, sensor, valor, horário UTC, nó de origem e vetor
+causal. A resposta ao envio informa quantas atualizações foram recebidas
+e quantas já puderam ser aplicadas. Essa distinção importa: receber uma
+mensagem fora de ordem não significa que sua leitura já esteja visível na
+tabela consultada pelo dashboard.
 
-\subsection{Web services HTTP}
+A API HTTP lista sensores e leituras, consulta a disponibilidade de cada banco
+e expõe os endpoints de réplicas
+\url{/api/readings/{eventId}/replicas} e de divergências
+\url{/api/replication/divergences}. A consulta de um UUID distingue
+\texttt{present}, \texttt{missing} e \texttt{unavailable}. A comparação de
+divergências usa a união dos UUIDs observados nos bancos disponíveis e
+identifica em quais bancos acessíveis cada evento falta. Sua janela padrão
+é de 15 minutos, limitada a uma hora; com um banco indisponível, o resultado
+é parcial. A API detecta diferenças, mas o reparo depende do Gossip dos nós.
+RPC e web services são os dois requisitos escolhidos na primeira entrega.
 
-Para consultar o sistema, desenvolvemos uma API REST com as rotas
-\texttt{GET /api/sensors}, \texttt{GET /api/readings},
-\texttt{GET /api/readings/\{eventId\}/replicas},
-\texttt{GET /api/cluster/databases}, \texttt{GET /api/cluster/health} e
-\texttt{GET /api/replication/divergences}. Na consulta de leituras, usamos
-os filtros \texttt{node}, \texttt{limit} e \texttt{sensorId}.
+No firmware opcional, o ESP32 consulta NTP e usa o horário UTC na medição.
+O simulador .NET usa o relógio do sistema; o ambiente Docker não executa o
+método de sincronização do firmware.
 
-Ao consultar um \texttt{eventId}, a API verifica os três bancos e retorna
-\texttt{present} para uma cópia encontrada, \texttt{missing} para uma cópia
-ausente em banco acessível e \texttt{unavailable} para um banco indisponível.
-Assim, distinguimos falta de registro de falha de acesso.
+\subsection{Controle de réplicas: Gossip causal}
 
-A rota \texttt{GET /api/replication/divergences} considera, por padrão,
-leituras dos últimos 15 minutos e aceita janelas UTC de até uma hora.
-A API reúne os UUIDs dos bancos acessíveis em um conjunto e compara esse
-resultado com os registros de cada banco para identificar os ausentes.
+Escolhemos, para a segunda entrega, implementar um algoritmo de controle de
+réplicas, e não 2PC nem uma comparação de desempenho com uma única máquina.
+Cada nó mantém um relógio vetorial de três posições. Na origem, a gravação
+da leitura, a inclusão no log Gossip e o avanço do relógio acontecem na
+mesma transação PostgreSQL, sob bloqueio da linha de estado. Se a transação
+falhar, não fica uma atualização com relógio avançado sem sua leitura.
 
-Um evento presente em \texttt{db1} e \texttt{db2}, mas ausente em
-\texttt{db3}, será apontado como divergente. Se \texttt{db3} estiver
-indisponível, a comparação será marcada como parcial. As rotas de saúde
-da API e de disponibilidade dos bancos verificam estados diferentes.
+O vetor é indexado pelo identificador do nó (1 a 3). Quando o nó 1 cria uma
+medição, incrementa sua própria posição; se já aplicou eventos dos outros
+nós, seu vetor também registra esse conhecimento. Por exemplo, a partir
+de $[1,0,0]$, uma atualização recebida da origem 2 com vetor $[1,1,0]$
+depende da primeira atualização do nó 1. Um destinatário com vetor
+$[0,0,0]$ pode guardar a segunda mensagem no log, mas só poderá aplicá-la
+depois de receber e aplicar a dependência. Esta regra evita expor uma
+leitura causalmente posterior antes da anterior.
 
-\subsection{Relógio físico no firmware opcional}
+Periodicamente, o \texttt{GossipWorker} consulta o relógio aplicado de cada
+peer. Primeiro solicita atualizações ausentes (\emph{pull}); depois envia
+ao peer lotes das atualizações que ele ainda não aplicou (\emph{push}).
+O lote limitado distribui oportunidades entre as três origens. O log
+persistente permite reenviar eventos após reinicializações, sem depender
+apenas de memória. O recebimento registra mesmo eventos fora de ordem.
+Uma atualização só é aplicada quando sua sequência é a próxima da origem
+e todas as demais dependências indicadas no vetor já foram aplicadas;
+caso contrário, permanece pendente.
 
-No firmware do ESP32, o dispositivo consulta um servidor NTP após conectar
-ao Wi-Fi e usa o horário UTC em \texttt{collected\_at\_utc}. Esse fluxo
-pode ser demonstrado com o dispositivo físico.
+Em cada contato, o nó compara vetores \emph{aplicados}, não simplesmente o
+número de mensagens recebidas. A seleção no log busca sequências posteriores
+às posições conhecidas pelo peer e limita o lote (90 atualizações por
+padrão). Atualizações pendentes podem ser retransmitidas: o registro repetido
+é validado e não cria uma segunda leitura. Ao receber uma dependência que
+faltava, o repositório tenta aplicar também as pendências agora liberadas.
+As transações locais protegem o relógio de uma mesma réplica contra avanços
+concorrentes; não constituem um \emph{commit} atômico entre bancos.
 
-No Docker, o simulador .NET usa \texttt{DateTimeOffset.UtcNow} para publicar
-medições. Com esse ambiente, apresentamos o funcionamento do gRPC e dos web
-services HTTP; a demonstração NTP utiliza o ESP32.
+Para um UUID já conhecido, o repositório valida os dados e o relógio antes
+de aceitá-lo como retransmissão. A restrição de unicidade da sequência por
+origem impede dois eventos diferentes na mesma posição. Essas medidas
+oferecem idempotência e convergência eventual para eventos imutáveis que
+continuem disponíveis em algum banco, não consenso ou transação
+distribuída entre os três PostgreSQL.
 
-\section{Interface web de monitoramento}
+\section{Tratamento de falhas e verificação}
 
-Desenvolvemos um frontend em React para acompanhar os dados retornados pela
-API. Na tela \emph{Visão geral} (Figura~\ref{fig:frontend}), vemos o número de sensores cadastrados, a
-disponibilidade dos três bancos e as leituras mais recentes de temperatura,
-pressão e nível. Também podemos selecionar um sensor para consultar seu
-histórico e acompanhar as últimas medições. O painel atualiza as informações
-periodicamente, facilitando a observação dos dados publicados pelo simulador.
+Uma chamada gRPC tem \emph{deadline} configurável (20 segundos por padrão);
+o \texttt{GossipWorker} registra a indisponibilidade do peer e continua seus
+ciclos. Após o retorno, \emph{pull} e \emph{push} procuram as atualizações
+ausentes no log persistente. O processamento não apaga a leitura já gravada
+localmente por causa da falha de um peer. O cliente MQTT e o simulador
+também tentam reconectar ao broker em ciclos posteriores. A disponibilidade
+de cada banco pode ser consultada na API, mas essa consulta não testa o gRPC
+do nó correspondente.
 
-O menu lateral organiza as telas de \emph{Medições}, \emph{Infraestrutura} e
-\emph{Replicação}. Com elas, podemos inspecionar os registros, verificar o
-estado dos bancos e observar as divergências identificadas pela API. O
-frontend consulta a API HTTP; a gravação e a replicação das leituras ficam a
-cargo dos nós.
+Uma falha de comunicação não altera a configuração de proprietários:
+\texttt{node-1} e \texttt{node-2} continuam recebendo seus respectivos
+sensores durante a queda de \texttt{node-3}. Os eventos que armazenarem
+ficam no log para sincronização posterior. Quando o processo 3 volta,
+seu banco ainda contém o relógio aplicado anterior e o worker solicita
+as sequências que faltam. Se também faltar uma dependência causal, o evento
+posterior aguarda no log até que ela seja obtida. Não há eleição de líder
+nem substituição automática do consumidor MQTT do sensor do nó 3.
 
-\begin{figure}[H]
-\centering
-\includegraphics[width=.56\textwidth]{images/frontend-visao-geral.png}
-\caption{Tela Visão geral do frontend, com estado dos bancos e leituras dos sensores.}
-\label{fig:frontend}
-\end{figure}
+O repositório contém testes unitários do relógio vetorial e do mapeamento
+Protobuf. Os testes de integração com PostgreSQL exercitam a transação da
+gravação local, \emph{rollback} por falha, idempotência, recuperação de evento
+posterior ao relógio conhecido, aplicação fora de ordem, dependência causal
+entre origens e rejeição de UUID com conteúdo conflitante. Esses testes
+exigem um banco configurado; sem \texttt{GOSSIP\_TEST\_CONNECTION\_STRING},
+os casos de integração são ignorados.
 
-\section{Desafios e verificação da primeira entrega}
+Os casos de integração verificam propriedades diferentes: provocar falha
+de chave estrangeira serve para conferir que a transação não avança o
+relógio; reenviar o mesmo UUID verifica que leitura e log continuam
+únicos; receber a sequência 2 antes da 1 verifica que a segunda permanece
+pendente até chegar sua predecessora. Outro caso envia um evento cuja
+dependência vem de outra origem e verifica a aplicação somente após essa
+dependência. São testes de repositório contra PostgreSQL, não ensaios
+de perda de pacotes, partição de rede ou indisponibilidade prolongada.
 
-Durante o desenvolvimento, cuidamos da ordem de inicialização dos bancos,
-scripts e nós por meio das dependências e verificações de saúde do Compose.
-Também tratamos mensagens repetidas do MQTT com QoS 1: o UUID e
-\texttt{ON CONFLICT DO NOTHING} evitam duplicatas em cada banco.
+O workflow \texttt{.github/workflows/gossip.yml} prepara o banco para esses
+testes e define um ensaio de falha com três nós e o simulador: aguarda
+atualizações iniciais, para \texttt{node-3} sem parar \texttt{db3}, verifica
+que as contagens aplicadas dos demais bancos avançaram, interrompe o
+simulador, reinicia o nó e espera as contagens convergirem. É um teste de
+recuperação de processo; contagens iguais, isoladamente, não comprovam a
+igualdade de todos os UUIDs ou campos. A API permite inspecionar GUIDs
+ausentes em uma janela, mas não substitui uma verificação integral dos
+três bancos.
 
-Outro cuidado foi tornar visível a replicação: os logs mostram envios e
-erros de comunicação, enquanto a API permite conferir as cópias encontradas
-em cada banco.
+\subsection{Cenários de falha e alcance da recuperação}
 
-Para observar falhas, podemos parar \texttt{node-3} mantendo \texttt{db3}
-ativo: a API ainda consulta esse banco. Ao parar \texttt{db3}, a comparação
-é parcial. Após reiniciar os serviços, consultamos novamente as cópias.
+O mecanismo trata de formas diferentes a interrupção de um \emph{peer} e a
+indisponibilidade da própria persistência. Se o serviço gRPC de um nó
+estiver fora do ar, os outros continuam aceitando seus sensores e podem
+transmitir as atualizações quando ele voltar. Seu PostgreSQL pode continuar
+acessível à API durante a parada, o que permite observar uma divergência
+temporária. Se o banco desse nó ficar indisponível, o processo não consegue
+consultar nem atualizar o próprio log; não existe outro banco configurado
+como destino automático de suas escritas. A API sinaliza a indisponibilidade
+do banco e não pode classificá-lo como ``sem eventos'' apenas por não obter
+uma resposta.
 
-Para conferir os dados, iniciamos o perfil \texttt{demo}, consultamos
-\texttt{GET /api/readings?node=1\&limit=20} e usamos um \texttt{eventId}
-na rota de réplicas. A consulta de divergências mostra diferenças por período;
-republicar o mesmo UUID permite verificar a prevenção de duplicatas.
+Uma interrupção do broker MQTT é um caso diferente: os clientes tentam
+reconectar, mas uma medição não entregue a nenhum proprietário não entra
+no log Gossip. Também não basta existir uma cópia de um evento em qualquer
+instante para garantir recuperação irrestrita: o nó que detém a cópia
+precisa permanecer alcançável, e os metadados de sequência necessários à
+replicação precisam estar no log. O intervalo entre tentativas, a duração
+das chamadas gRPC e o limite de lote influenciam o tempo até a convergência.
+O intervalo padrão do worker é de cinco segundos, mas isso não equivale a
+um prazo máximo de recuperação: uma chamada pode aguardar seu
+\emph{deadline}, e um atraso com muitas atualizações pode exigir vários
+ciclos. Não há compromisso de disponibilidade durante partições de rede.
 
-Na apresentação, os logs mostram as publicações, a gravação e as respostas
-gRPC. O dashboard reúne as leituras, o estado dos bancos e as divergências.
+Para repetir manualmente o ensaio, executa-se
+\texttt{docker compose -{}-profile demo up -d -{}-build} na pasta
+\texttt{src/IoTDistributed.Node}, verifica-se o surgimento de leituras e
+interrompe-se apenas \texttt{node-3}. Mantendo \texttt{db3} acessível,
+a API ainda pode apontar eventos ausentes nesse banco. Após parar o
+simulador e reiniciar o processo, é possível consultar o log Gossip em
+cada banco e os UUIDs do período na API. Uma divergência transitória é
+esperada antes da sincronização; a comparação de GUIDs deve considerar
+somente bancos disponíveis e uma janela que inclua os eventos do ensaio.
+
+\subsection{Critérios observáveis para os testes}
+
+No ensaio de parada do nó 3, os valores medidos durante sua ausência para
+os sensores dos nós 1 e 2 devem continuar aparecendo nos bancos desses
+proprietários. Enquanto \texttt{db3} está acessível e o processo 3 está
+parado, esses UUIDs podem aparecer como \texttt{missing} nesse banco.
+Depois do reinício e de tempo suficiente para a troca de lotes, os mesmos
+UUIDs devem estar presentes nos três bancos. O log deve registrar as
+atualizações como aplicadas e não deve haver mais de uma leitura por UUID
+em um mesmo banco. Esse último critério decorre tanto da validação no
+repositório quanto da chave primária; contagens totais, por si só, não
+permitem identificar eventos diferentes que se compensam.
+
+Para tornar a conferência reproduzível, é importante anotar uma janela UTC
+que cubra as publicações feitas durante a falha e interromper o simulador
+antes de comparar os estados finais. Caso contrário, novas leituras
+continuam chegando enquanto a comparação é feita e produzem diferenças
+transitórias mesmo quando a sincronização está funcionando. Outra
+verificação possível é consultar, em cada PostgreSQL, as quantidades do
+log agrupadas por nó de origem e o número de registros com instante de
+aplicação preenchido. Uma contagem crescente de pendências após o retorno
+indica que também se devem inspecionar dependências causais ausentes e
+erros nos logs dos nós; não basta afirmar que a conexão gRPC voltou.
+
+Não executamos testes de integração entre máquinas físicas nem medimos
+tempo de convergência ou ganho de desempenho. Mais importante: se o nó
+proprietário estiver desligado enquanto chegam novas publicações MQTT,
+elas podem não ser armazenadas em nenhum banco. Não há outro assinante
+para aquele sensor nem sessão MQTT persistente configurada para garantir
+essas mensagens. Uma falha de processamento na rotina MQTT também é
+registrada, mas não há garantia demonstrada de reentrega após o erro.
+O Gossip só recupera eventos previamente armazenados em algum banco;
+perda de todas as cópias ou de dados anteriores à migração para o log
+causal está fora dessa garantia.
+
+\section{Desafios encontrados}
+
+Na primeira etapa, a inicialização dos bancos e dos scripts exigiu
+dependências e verificações de saúde no Compose. Também foi necessário
+associar um tópico MQTT a cada proprietário e tornar as cópias consultáveis
+pela API e pelo dashboard.
+
+Na segunda etapa, o desafio foi substituir o envio imediato por um log
+retransmissível, sem avançar o relógio quando uma gravação falha nem
+duplicar uma medição após reenvio. As atualizações recebidas fora de ordem
+exigiram separar ``recebida'' de ``aplicada'' e só avançar o relógio depois
+de satisfazer as dependências. A análise de falhas também exigiu distinguir
+parada de um processo com seu banco ainda acessível de indisponibilidade
+do banco ou perda de mensagens na origem MQTT.
+
+Outro cuidado é não confundir observabilidade com garantia de consistência:
+o painel identifica UUIDs presentes em pelo menos um banco e ausentes em
+outro, mas não compara o conteúdo de registros que compartilham o mesmo
+UUID e não corrige réplicas diretamente. A janela de consulta também pode
+excluir eventos mais antigos. Por isso, uma tela sem divergências não
+comprova que todo o histórico esteja sincronizado.
 
 \section{Participação dos integrantes}
 
 \begin{itemize}
 \item \textbf{Bruno Guimarães Bitencourt}: configuração da infraestrutura
 Docker/Compose, dos bancos PostgreSQL e dos scripts usados para criar as
-tabelas e cadastrar os sensores.
+tabelas e cadastrar os sensores na primeira entrega. Na segunda entrega,
+implementação das funcionalidades acrescentadas ao sistema, incluindo o
+Gossip causal e a recuperação de réplicas após falhas.
 \item \textbf{João Miguel de Abreu Constâncio}: implementação da recepção de
 mensagens MQTT, das validações e da replicação por gRPC, além da colaboração
-na redação das partes de arquitetura e requisitos.
+na redação das partes de arquitetura e requisitos na primeira entrega.
+Na segunda entrega, desenvolvimento dos slides da apresentação.
 \item \textbf{Ramon Vinícius Silva Corrêa}: desenvolvimento da API de
 consulta, integração com o simulador ESP32 e organização e revisão do
-relatório.
+relatório na primeira entrega. Na segunda entrega, atualização do relatório.
 \end{itemize}
 
-\section{Considerações finais}
+\section{Conclusão e melhorias futuras}
 
-Nesta primeira entrega, reunimos MQTT para receber medições, gRPC para
-compartilhá-las entre os nós e uma API HTTP para consultar os bancos. Com
-isso, demonstramos os requisitos de RPC e web services no ambiente Docker.
-A sincronização NTP está presente no firmware opcional para ESP32 físico.
+A segunda etapa acrescenta recuperação de réplicas após falha temporária
+de um nó, por meio de um log persistente e trocas periódicas gRPC com
+aplicação causal. Os testes de repositório e o ensaio automatizado de
+parada e retorno cobrem propriedades importantes, mas não justificam
+afirmar tolerância a toda perda de dados. Como próximos passos, propomos
+garantir a entrega MQTT durante a ausência do proprietário, comparar
+conteúdo e UUIDs de réplicas em testes de ponta a ponta, medir latência de
+convergência e avaliar o sistema em máquinas distintas.
 
 \end{document}
