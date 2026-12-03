@@ -1,0 +1,287 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[brazilian]{babel}
+\usepackage{lmodern}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+% Paleta clara, com contraste adequado para projeção.
+\definecolor{navy}{HTML}{FFFFFF}
+\definecolor{card}{HTML}{F0F4FA}
+\definecolor{cardtop}{HTML}{E2EAF5}
+\definecolor{whiteblue}{HTML}{17253D}
+\definecolor{muted}{HTML}{4B5C73}
+\definecolor{blue}{HTML}{2353A1}
+\definecolor{mint}{HTML}{087A61}
+\definecolor{amber}{HTML}{945500}
+
+\setbeamercolor{background canvas}{bg=white}
+\setbeamercolor{normal text}{fg=whiteblue,bg=white}
+\setbeamercolor{structure}{fg=blue}
+\setbeamercolor{frametitle}{fg=whiteblue,bg=navy}
+\setbeamercolor{block title}{fg=whiteblue,bg=cardtop}
+\setbeamercolor{block body}{fg=whiteblue,bg=card}
+\setbeamercolor{alerted text}{fg=amber}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize item}{\color{mint}$\bullet$}
+\setbeamertemplate{itemize subitem}{\color{blue}$\bullet$}
+\setbeamertemplate{frametitle}{%
+  \vspace{0.25cm}\hspace{0.5cm}\Large\bfseries\insertframetitle\par
+  \vspace{0.12cm}\hspace{0.5cm}{\color{mint}\rule{1.0cm}{2pt}}\vspace{0.12cm}}
+\setbeamertemplate{footline}{%
+  \hfill{\color{muted}\scriptsize IoT DISTRIBUTED\quad
+  \insertframenumber/\inserttotalframenumber}\hspace{0.52cm}\vspace{0.23cm}}
+
+\newcommand{\mutedtext}[1]{{\color{muted}#1}}
+\newcommand{\highlight}[1]{{\color{mint}\bfseries #1}}
+
+\begin{document}
+
+% 0:20 | acumulado 0:20
+\begin{frame}[plain]
+  \begin{tikzpicture}[remember picture,overlay]
+    \fill[card] (current page.north east) rectangle
+      ([xshift=-4.25cm]current page.south east);
+    \draw[blue,line width=1.4pt] ([xshift=-4.25cm]current page.north east)
+      -- ([xshift=-4.25cm]current page.south east);
+  \end{tikzpicture}
+  \vspace{0.85cm}
+  {\color{mint}\small COMPUTAÇÃO DISTRIBUÍDA \quad / \quad 2026.2}\par
+  \vspace{0.55cm}
+  {\Huge\bfseries IoT Distributed}\par
+  \vspace{0.24cm}
+  {\Large Coleta, replicação e recuperação\par}
+  {\Large em uma rede de sensores}\par
+  \vspace{0.65cm}
+  \mutedtext{Bruno G. Bitencourt \quad João M. A. Constâncio\par
+    Ramon V. S. Corrêa}\par
+  \begin{tikzpicture}[remember picture,overlay]
+    \node at ([xshift=-2.1cm,yshift=-0.15cm]current page.center)
+      {};
+    \node[opacity=.86] at ([xshift=-2.05cm]current page.east)
+      {\includegraphics[width=3.25cm]{../../frontend/iotdistributed-web/src/assets/hero.png}};
+  \end{tikzpicture}
+\end{frame}
+
+% 0:45 | acumulado 1:05
+\begin{frame}{O problema que o projeto resolve}
+  \vspace{0.15cm}
+  {\LARGE\highlight{E se um nó parar?}}\par
+  \vspace{0.48cm}
+  \begin{columns}[T,onlytextwidth]
+    \column{0.48\textwidth}
+      \begin{block}{03 sensores}
+        \vspace{0.22cm}
+        {\large Temperatura \quad Pressão \quad Nível}
+        \vspace{0.28cm}
+      \end{block}
+    \column{0.48\textwidth}
+      \begin{block}{03 bancos independentes}
+        \vspace{0.22cm}
+        {\large Armazenar \quad Replicar \quad Recuperar}
+        \vspace{0.28cm}
+      \end{block}
+  \end{columns}
+  \vfill
+  \mutedtext{Se um nó falha, suas cópias ficam atrasadas.
+  O objetivo é recuperá-las quando ele voltar.}
+\end{frame}
+
+% 1:00 | acumulado 2:05
+\begin{frame}{Arquitetura ponta a ponta}
+  \centering
+  \vspace{0.14cm}
+  \begin{tikzpicture}[
+    >=Latex,
+    box/.style={draw=blue!65,rounded corners=4pt,fill=card,
+      minimum width=2.0cm,minimum height=.78cm,align=center,
+      text=whiteblue,font=\small},
+    data/.style={draw=mint!80,rounded corners=4pt,fill=card,
+      minimum width=1.45cm,minimum height=.66cm,align=center,
+      text=whiteblue,font=\small},
+    line/.style={->,thick,draw=blue}
+  ]
+    \node[box] (producer) at (-4.95,0) {Simulador .NET\\ou ESP32};
+    \node[box] (broker) at (-2.35,0) {EMQX\\MQTT};
+    \node[box] (n1) at (.5,1.55) {Nó 1\\TEMP};
+    \node[box] (n2) at (.5,0) {Nó 2\\PRESS};
+    \node[box] (n3) at (.5,-1.55) {Nó 3\\LEVEL};
+    \node[data] (db1) at (3.0,1.55) {DB1};
+    \node[data] (db2) at (3.0,0) {DB2};
+    \node[data] (db3) at (3.0,-1.55) {DB3};
+    \node[box] (api) at (5.45,0) {API REST\\+ React};
+    \draw[line] (producer) -- (broker);
+    \draw[line] (broker.east) -| (n1.west);
+    \draw[line] (broker) -- (n2);
+    \draw[line] (broker.east) -| (n3.west);
+    \draw[<->,thick,draw=mint] (n1.south) -- (n2.north);
+    \draw[<->,thick,draw=mint] (n2.south) -- (n3.north);
+    \draw[line] (n1) -- (db1);
+    \draw[line] (n2) -- (db2);
+    \draw[line] (n3) -- (db3);
+    \draw[line] (db1.east) -| (api.north);
+    \draw[line] (db2) -- (api);
+    \draw[line] (db3.east) -| (api.south);
+  \end{tikzpicture}\par
+  \vspace{0.37cm}
+  {\small MQTT entrega cada sensor ao nó proprietário;
+  a API consulta os três bancos.}\par
+  \vspace{0.14cm}
+  \mutedtext{\scriptsize Cada nó troca Gossip com os outros dois;
+  setas verdes mostram apenas parte das conexões.}
+\end{frame}
+
+% 0:55 | acumulado 3:00
+\begin{frame}{Entrada de dados: com ou sem hardware}
+  \begin{columns}[T,onlytextwidth]
+    \column{0.48\textwidth}
+      \begin{block}{ESP32}
+        \vspace{0.24cm}
+        {\Large Wi-Fi + \highlight{NTP}}\par
+        \vspace{0.27cm}
+        \mutedtext{Firmware opcional}
+        \vspace{0.17cm}
+      \end{block}
+    \column{0.48\textwidth}
+      \begin{block}{Simulador .NET}
+        \vspace{0.24cm}
+        {\Large \highlight{3 leituras / 5 s}}\par
+        \vspace{0.27cm}
+        \mutedtext{Sem hardware}
+        \vspace{0.17cm}
+      \end{block}
+  \end{columns}
+  \vspace{0.45cm}
+  \centering
+  {\large\color{mint}Ambos publicam MQTT \quad $\longrightarrow$ \quad
+    mesmo formato de medição}\par
+  \vspace{0.27cm}
+  \mutedtext{\small Cada mensagem leva sensor, valor, horário e UUID.}
+\end{frame}
+
+% 0:55 | acumulado 3:55
+\begin{frame}{Primeira entrega: RPC e web services}
+  \begin{columns}[T,onlytextwidth]
+    \column{0.48\textwidth}
+      \begin{block}{01 \quad RPC entre nós}
+        \vspace{0.36cm}
+        {\LARGE\highlight{gRPC}}\par
+        \vspace{0.13cm}
+        \mutedtext{Nós trocam mensagens Protocol Buffers.}
+        \vspace{0.37cm}
+      \end{block}
+    \column{0.48\textwidth}
+      \begin{block}{02 \quad Consulta externa}
+        \vspace{0.36cm}
+        {\LARGE\highlight{API REST}}\par
+        \vspace{0.13cm}
+        \mutedtext{Frontend consulta leituras e bancos.}
+        \vspace{0.37cm}
+      \end{block}
+  \end{columns}
+  \vfill
+  \centering\mutedtext{A API observa. A replicação acontece nos nós.}
+\end{frame}
+
+% 0:45 | acumulado 4:40
+\begin{frame}{O sistema visto pelo usuário}
+  \centering
+  \includegraphics[width=0.94\textwidth,height=0.67\textheight,
+    keepaspectratio]{../codigo_latex/images/frontend-visao-geral.png}
+  \vspace{0.07cm}\par
+  {\small\highlight{React + API:} sensores, histórico e replicação.}\par
+  \mutedtext{\scriptsize Captura anterior do repositório; valores não são ao vivo.}
+\end{frame}
+
+% 1:05 | acumulado 5:45
+\begin{frame}{Segunda entrega: replicação causal}
+  \vspace{0.05cm}
+  \begin{columns}[T,onlytextwidth]
+    \column{0.57\textwidth}
+      \begin{block}{Gossip entre os nós}
+        \vspace{0.2cm}
+        {\Large Estado $\longrightarrow$ \highlight{Pull}
+          $\longrightarrow$ \highlight{Push}}\par
+        \vspace{0.26cm}
+      \end{block}
+      \vspace{0.1cm}
+      \mutedtext{O log persistente guarda eventos para reenvio.}
+    \column{0.39\textwidth}
+      \begin{block}{Ordem causal}
+        \vspace{0.18cm}
+        {\large\highlight{$[1,1,0]$}}\par
+        \vspace{0.15cm}
+        \mutedtext{Aguarda eventos anteriores.}
+        \vspace{0.24cm}
+      \end{block}
+  \end{columns}
+  \vfill
+  \centering\mutedtext{A transação local mantém leitura,
+  log e relógio sincronizados.}
+\end{frame}
+
+% 1:05 | acumulado 6:50
+\begin{frame}{Falha e recuperação: nó 3}
+  \begin{columns}[T,onlytextwidth]
+    \column{0.32\textwidth}
+      \begin{block}{1. Parar}
+        \vspace{0.25cm}
+        \Large Nó 3 offline\par
+        \small\mutedtext{Nós 1 e 2 seguem ativos.}
+        \vspace{0.25cm}
+      \end{block}
+    \column{0.32\textwidth}
+      \begin{block}{2. Observar}
+        \vspace{0.25cm}
+        \Large DB3 atrasado\par
+        \small\mutedtext{API mostra UUIDs ausentes.}
+        \vspace{0.25cm}
+      \end{block}
+    \column{0.32\textwidth}
+      \begin{block}{3. Retomar}
+        \vspace{0.25cm}
+        \Large Gossip recupera\par
+        \small\mutedtext{O nó busca o que faltou.}
+        \vspace{0.25cm}
+      \end{block}
+  \end{columns}
+  \vspace{0.42cm}
+  \centering{\large\highlight{Aba Replicação:} antes $\rightarrow$ durante
+  $\rightarrow$ depois}\par
+  \vspace{0.3cm}
+  {\color{amber}\small Limite: novas medições do sensor do nó 3
+  podem se perder durante a parada.}
+\end{frame}
+
+% 0:55 | total estimado 7:45, com ~15 s de margem.
+\begin{frame}{Verificação, limites e próximos passos}
+  \begin{columns}[T,onlytextwidth]
+    \column{0.48\textwidth}
+      \begin{block}{Verificação}
+        \vspace{0.18cm}
+        {\large Testes de Gossip}\par
+        \small\mutedtext{Ordem causal e idempotência.}\par
+        {\large Ensaio de queda e retorno}
+        \vspace{0.18cm}
+      \end{block}
+    \column{0.48\textwidth}
+      \begin{block}{Limites}
+        \vspace{0.18cm}
+        {\large Sem failover MQTT}\par
+        {\large Contagens $\ne$ dados iguais}
+        \vspace{0.18cm}
+      \end{block}
+  \end{columns}
+  \vspace{0.37cm}
+  \centering\mutedtext{Próximos passos: entrega MQTT, comparação por UUID,
+  tempo de convergência.}\par
+  \vspace{0.3cm}
+  \begin{center}
+    \large\highlight{Obrigado!}\quad Perguntas?
+  \end{center}
+\end{frame}
+
+\end{document}
